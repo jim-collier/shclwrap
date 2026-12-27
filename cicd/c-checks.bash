@@ -15,12 +15,17 @@ source "${here}/tool-pins.env"
 source "${here}/utility/include/run-lock.bash"
 source "${here}/utility/include/cpu-cap.bash"
 source "${here}/utility/include/docker-tidy.bash"
+source "${here}/utility/include/mem-cap.bash"
 fLowPriority
 
 if (($# < 3)); then
 	echo "usage: c-checks.bash MODE VERSION WORKDIR [FUZZ ARGS...]" >&2
 	exit 2
 fi
+## The memory cap, before anything starts. Alone, the run goes in a user scope at the cap;
+## under cicd.bash it already is. A step killed at the cap exits 137.
+fMemCtrArgs memArgs || exit 2
+fMemScope "${here}/c-checks.bash" "$@"
 
 mode="$1"
 version="$2"
@@ -80,10 +85,12 @@ rmFlag=(--rm); if [[ "${SHCLW_KEEP_TEMP:-}" == 1 ]]; then rmFlag=(); fi
 if docker container inspect "${name}" >/dev/null 2>&1; then name+="-$$"; fi
 
 ## The init passes Ctrl+C on to the whole tree, so an aborted run doesn't leave the container going.
-## nice on this side doesn't reach the container, so it gets a CPU cap, a low share, and its own nice.
+## nice on this side doesn't reach the container, so it gets a CPU cap, a low share, and its own nice,
+## and the memory cap with no swap, first in line for the OOM killer.
 exec docker run "${rmFlag[@]}" --init --env TINI_KILL_PROCESS_GROUP=1 --user "$(id -u):$(id -g)" --network="${network}" \
 	--name "${name}" --label dev.project=shclwrap --label "dev.run=${runId}" \
 	--cpus "${cpuJobs}" --cpu-shares 256 --env SHCLW_JOBS="${cpuJobs}" --env GOMAXPROCS="${cpuJobs}" \
+	"${memArgs[@]}" \
 	--env HOME=/home/ci --env TMPDIR=/work --env TEMP=/work --env TMP=/work \
 	--mount "type=bind,src=${home},dst=/home/ci" \
 	--mount "type=bind,src=${root},dst=/src,readonly" \

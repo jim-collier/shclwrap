@@ -79,6 +79,10 @@
 ##	- Runs at nice 19 and idle IO. Parallel tools get half the CPUs, or a quarter
 ##	  when the 1-minute load is over half the CPU count, checked before each
 ##	  stage. The leak checks, sanitized C, and fuzz always get a quarter.
+##	- Memory: CICD_MEM_CAP, a docker size such as 24g, or none. Default a third
+##	  of the RAM, from 4g to 32g. Each container gets it with no swap and goes
+##	  first to the OOM killer, and so does the run itself, in a systemd user
+##	  scope, where one can be had. A step killed at the cap exits 137.
 ##	- One run per tree at a time. A second one, such as a push hook, waits for
 ##	  the first. --dry-run and --help don't.
 ##	- C builds against the shcl.h pinned in source/c/shcl-pins.env, fetched by
@@ -106,6 +110,7 @@ source "${root}/source/python/shcl-pins.env"
 source "${here}/utility/include/gfs-rotate.bash"
 source "${here}/utility/include/run-lock.bash"
 source "${here}/utility/include/cpu-cap.bash"
+source "${here}/utility/include/mem-cap.bash"
 source "${here}/utility/include/steps.bash"
 source "${here}/utility/include/c-tests.bash"
 source "${here}/utility/include/docker-tidy.bash"
@@ -122,7 +127,7 @@ export PATH="${HOME}/.cargo/bin:${PATH}"
 ## A workstation is usually running something else.
 fCpuCap
 
-cmdLine="$*"
+cmdLine="$*"; cliArgs=("$@")
 doQuick=0; doLeakcheck=""; doQuiet=0; assumeYes=0; dryRun=0; listTests=0; keepTemp=0
 doSync=1; doFormat=1; doLint=1; doTests=1; doFuzz=1; doContainer=1; doProfile=1; doRemote=1
 ## checkOnly: format checks and nothing syncs or prompts. runName is the named run that set it.
@@ -171,6 +176,9 @@ if [[ -z "${doLeakcheck}" ]]; then
 	if [[ "${runName}" == --backlog-run-quick ]]; then leakOffBy="--backlog-run-quick without --leakcheck"; fi
 fi
 if ((doLeakcheck && ! doContainer)); then doLeakcheck=0; leakOffBy="--no-container"; fi
+## The memory cap, checked before anything runs. Sets memCap. c-checks.bash and
+## lang-checks.bash give it to each container. A step killed at it exits 137.
+fMemCap || exit 2
 ## c-checks.bash and lang-checks.bash run on the host with these.
 if ((! doContainer)); then export SHCLW_C_HOST=1 SHCLW_LANG_HOST=1; fi
 ## c-checks.bash and lang-checks.bash leave off --rm with this.
@@ -205,6 +213,13 @@ profileSecs="${SHCLW_PROFILE_SECONDS:-5}"
 
 ## Output helpers (fEcho, fEcho_Clean, fSection) and step lines are in utility/include/steps.bash.
 fCpuNote(){ printf '%s of %s CPUs, load %s%s' "${cpuJobs}" "${cpuCount}" "${cpuLoad}" "$( ((cpuBusy)) && echo ' (busy)')"; }
+fMemNote(){
+	if [[ "${memCap}" == none ]]; then echo "none (CICD_MEM_CAP=none)"
+	elif ((dryRun)); then echo "${memCap}, no swap, each container, and the run in a user scope where one can be had"
+	elif [[ "${SHCLW_MEM_SCOPED:-}" == "${memCap}" ]]; then echo "${memCap}, no swap, the run in a user scope and each container"
+	else echo "${memCap}, no swap, each container (no user scope here)"
+	fi
+}
 ## fStep NAME [hard]: opens the step, with the CPU cap checked again for it.
 fStep(){ fStep_Start "$1"; fCpuCap "${2:-}"; fEcho_Clean "Jobs: $(fCpuNote)"; }
 fDie(){ { fEcho_Force "FAILED: $*"; fTest_Fail; fStep_Fail; echo; } >&2; exit 1; }
@@ -309,6 +324,7 @@ fCicdTests(){
 	fTest -q dee8b "lint-report doesn't read a path as a warning" bash "${here}/lint-report-test.bash"
 	fTest -q decb9 "line ends under core.autocrlf=true" bash "${here}/eol-test.bash"
 	fTest -q dedkv "CPU caps and low priority" bash "${here}/cpu-cap-test.bash"
+	fTest -q df2tj "memory cap with no swap on the run and each container" bash "${here}/mem-cap-test.bash"
 	fTest -q dedm7 "step and test lines" bash "${here}/steps-test.bash"
 	fTest -q dedn4 "pre-push hook gates only a push to main that changes more than docs" bash "${here}/hook-test.bash"
 	fTest dedn5 "C containers carry the run's name and labels" fDockerLabels
@@ -385,6 +401,7 @@ fPreflight(){
 	fEcho_Clean "Profile ......: $( ((doProfile)) && echo "${profileSecs}s of Go's Run over the shared cases -> cicd/artifacts/profiling/" || echo '(skipped)')"
 	fEcho_Clean "Other hosts ..: $( fStep_On "Other hosts" && echo 'Windows on b29w and macOS on b26 or vmKt6m, held through the host lock' || echo '(skipped)')"
 	fEcho_Clean "CPU cap ......: $(fCpuNote)"
+	fEcho_Clean "Memory cap ...: $(fMemNote)"
 	## ps, since a BSD nice with no command only prints its usage.
 	ni="$(ps -o ni= -p "$$" 2>/dev/null || true)"
 	fEcho_Clean "Priority .....: nice ${ni// /}$(command -v ionice >/dev/null && echo ", IO $(ionice -p $$ 2>/dev/null)")"
@@ -437,6 +454,11 @@ trap fCleanup EXIT
 trap 'trap "" PIPE; exit 130' INT
 
 if ((dryRun)); then fPreflight; if ((listTests)); then fListTests; fi; fEcho_Clean; exit 0; fi
+
+## The whole run again, once, in a user scope at the memory cap, so the host
+## steps (format, shellcheck, cicd's own tests, and everything under
+## --no-container) are capped too.
+fMemScope "${here}/cicd.bash" "${cliArgs[@]}"
 
 ## Tee the whole run to a rotated log, for cicd/utility/lint-report.bash.
 fRunLog "${root}/cicd/artifacts/lint" stamp logFd
@@ -688,3 +710,4 @@ fEcho_Clean
 ##		- 2026-10-26 JC: A full run starts the ci workflow on GitHub first and waits for it last. --no-remote skips it.
 ##		- 2026-10-28 JC: An Other hosts step runs the tests on Windows, on b29w, held through the host lock. --no-remote and the quick runs skip it.
 ##		- 2026-10-28 JC: The Other hosts step runs them on macOS too, on b26 or vmKt6m.
+##		- 2026-11-09 JC: A memory cap with no swap, CICD_MEM_CAP, on the run and each container.

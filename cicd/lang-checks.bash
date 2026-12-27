@@ -18,12 +18,17 @@ source "${here}/tool-pins.env"
 source "${here}/utility/include/run-lock.bash"
 source "${here}/utility/include/cpu-cap.bash"
 source "${here}/utility/include/docker-tidy.bash"
+source "${here}/utility/include/mem-cap.bash"
 fLowPriority
 
 if (($# < 2)); then
 	echo "usage: lang-checks.bash MODE WORKDIR [ARGS...]" >&2
 	exit 2
 fi
+## The memory cap, before anything starts. Alone, the run goes in a user scope at the cap;
+## under cicd.bash it already is. A step killed at the cap exits 137.
+fMemCtrArgs memArgs || exit 2
+fMemScope "${here}/lang-checks.bash" "$@"
 
 mode="$1"
 work="$(realpath "$2")"
@@ -76,11 +81,12 @@ name="shclwrap-${runId}-lang-${mode}"
 rmFlag=(--rm); if [[ "${SHCLW_KEEP_TEMP:-}" == 1 ]]; then rmFlag=(); fi
 if docker container inspect "${name}" >/dev/null 2>&1; then name+="-$$"; fi
 
-## The network is for a cold module or crate cache.
+## The network is for a cold module or crate cache. The memory cap is as in c-checks.bash.
 exec docker run "${rmFlag[@]}" --init --env TINI_KILL_PROCESS_GROUP=1 --user "$(id -u):$(id -g)" --network=bridge \
 	--name "${name}" --label dev.project=shclwrap --label "dev.run=${runId}" \
 	--cpus "${cpuJobs}" --cpu-shares 256 --env SHCLW_JOBS="${cpuJobs}" --env GOMAXPROCS="${cpuJobs}" \
 	--env RAYON_NUM_THREADS="${cpuJobs}" --env RUST_TEST_THREADS="${cpuJobs}" --env CARGO_BUILD_JOBS="${cpuJobs}" \
+	"${memArgs[@]}" \
 	--env SHCLW_AREAS="${SHCLW_AREAS:-}" --env SHCLW_CARGO_LOCKED="${SHCLW_CARGO_LOCKED:-}" --env SHCLW_PY="${SHCLW_PY:-}" \
 	--env HOME=/home/ci --env TMPDIR=/work --env TEMP=/work --env TMP=/work --env GOPATH=/home/ci/go --env GOCACHE=/home/ci/go-build --env GOFLAGS=-modcacherw --env GOTOOLCHAIN=local \
 	--env CARGO_HOME=/home/ci/cargo --env CARGO_TARGET_DIR=/home/ci/target --env RUFF_CACHE_DIR=/home/ci/ruff \
@@ -95,3 +101,4 @@ exec docker run "${rmFlag[@]}" --init --env TINI_KILL_PROCESS_GROUP=1 --user "$(
 ##		- 2026-10-25 JC: Created.
 ##		- 2026-10-25 JC: The image is labeled by run, --rm goes under --keep-temp, and stale images go at the end of the cicd.bash run.
 ##		- 2026-10-25 JC: TMPDIR, TEMP and TMP point at the run's folder in the container too.
+##		- 2026-11-09 JC: The container gets the memory cap with no swap, and a run alone goes in a user scope at it.
